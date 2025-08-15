@@ -1,0 +1,89 @@
+# ── Python basics ───────────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.so
+*.egg
+*.egg-info/
+.eggs/
+build/
+dist/
+pip-wheel-metadata/
+*.manifest
+*.spec           # PyInstaller
+
+# Linters / type-checkers / tests / coverage
+.mypy_cache/
+.pytest_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+.pyre/
+.pytype/
+.ruff_cache/
+.cache/
+
+# Environments
+.venv/
+venv/
+ENV/
+env/
+.conda/
+.python-version
+.ipynb_checkpoints/
+
+# ── OS & IDE noise ─────────────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# ── Secrets & configs ──────────────────────────────────────────────────────────
+.env
+.env.*
+secrets/
+secrets/**
+
+# local overrides (keep crew.yaml in repo)
+configs/crew.local.yaml
+
+# ── Data & artifacts (keep placeholders) ───────────────────────────────────────
+data/cache/**
+data/embeddings/**
+data/resume/**
+data/tmp/**
+data/**/raw/**
+
+logs/**
+reports/**
+
+# keep directory placeholders if present
+!data/.gitkeep
+!logs/.gitkeep
+!reports/.gitkeep
+!data/README.md
+
+# ── Playwright / browser automation ────────────────────────────────────────────
+playwright/.cache/
+.playwright/
+test-results/
+downloads/
+*.crdownload
+
+# ── Databases / indexes / trackers ────────────────────────────────────────────
+*.db
+*.sqlite
+*.sqlite3
+index.faiss
+*.index
+chroma/
+chromadb/
+
+# ── Misc trash ────────────────────────────────────────────────────────────────
+*.log
+*.tmp
+*.bak
+*.swp
+*.swo
