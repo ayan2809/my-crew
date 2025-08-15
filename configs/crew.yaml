@@ -1,0 +1,319 @@
+version: "1.0"
+app: "my-crew"
+
+# ────────────────────────────────────────────────────────────────────────────────
+# Global model + runtime defaults (agents override as needed)
+# ────────────────────────────────────────────────────────────────────────────────
+model_defaults:
+  provider: openai
+  model: ${MODEL_NAME}
+  temperature: 0.4
+  top_p: 0.9
+  max_tokens: ${MAX_TOKENS}
+
+runtime:
+  log_level: ${LOG_LEVEL}
+  cache_dir: ${CACHE_DIR}
+  downloads_dir: ${PLAYWRIGHT_DOWNLOADS_DIR}
+  headless: ${HEADLESS}
+
+paths:
+  companies_file: "configs/companies.yaml"
+  rubric_file: "configs/rubric.yaml"
+  prompts:
+    jd_parser: "configs/prompts/jd_parser.md"
+    tailor_bullets: "configs/prompts/tailor_bullets.md"
+    tailor_cover: "configs/prompts/tailor_cover.md"
+    system_policies: "configs/prompts/system_policies.md"
+
+# ────────────────────────────────────────────────────────────────────────────────
+# Tool registry (your Python modules expose these callables/classes)
+# Names here are referenced by agents/tasks below.
+# ────────────────────────────────────────────────────────────────────────────────
+tools:
+  greenhouse_jobs:
+    kind: python
+    module: "src.tools.ats_greenhouse"
+    entrypoint: "fetch_greenhouse_jobs"        # (board_token: str) -> List[Job]
+  greenhouse_apply:
+    kind: python
+    module: "src.tools.ats_greenhouse"
+    entrypoint: "apply_greenhouse"             # implement where permitted
+  lever_jobs:
+    kind: python
+    module: "src.tools.ats_lever"
+    entrypoint: "fetch_lever_jobs"             # (company: str) -> List[Job]
+  gmail_ingest:
+    kind: python
+    module: "src.tools.gmail_ingest"
+    entrypoint: "parse_alert_emails"           # () -> List[EmailJobLead]
+  vector_search:
+    kind: python
+    module: "src.tools.vector_store"
+    entrypoint: "query"                        # (text:str, top_k:int) -> List[Doc]
+    params:
+      index_dir: ${VECTOR_DIR}
+  vector_upsert:
+    kind: python
+    module: "src.tools.vector_store"
+    entrypoint: "upsert_profile"               # (profile_json) -> ok
+    params:
+      index_dir: ${VECTOR_DIR}
+  browser_prefill:
+    kind: python
+    module: "src.tools.browser_prefill"
+    entrypoint: "prefill_and_pause"            # (url, payload) -> "await_submit"
+    params:
+      downloads_dir: ${PLAYWRIGHT_DOWNLOADS_DIR}
+      headless: ${HEADLESS}
+  sqlite_store:
+    kind: python
+    module: "src.tracker.store"
+    entrypoint: "upsert_application"           # (row) -> ok
+    params:
+      sqlite_path: ${SQLITE_PATH}
+  sqlite_query:
+    kind: python
+    module: "src.tracker.store"
+    entrypoint: "query"                        # (sql, params) -> rows
+
+# ────────────────────────────────────────────────────────────────────────────────
+# Agents (roles, goals, prompts, and model settings per our guide)
+# ────────────────────────────────────────────────────────────────────────────────
+agents:
+  profile_curator:
+    role: "Profile Curator"
+    goal: "Normalize resume, portfolio, and history into a canonical profile with embeddings."
+    backstory: "Meticulous normalizer that turns messy inputs into structured, versioned truth."
+    instructions: |
+      Use deterministic extraction. Create a profile JSON with: summary, skills{hard,soft}, roles,
+      projects, links, and achievements with metrics. Then upsert into the vector store.
+    tools: [vector_upsert]
+    allow_delegation: false
+    verbose: false
+    model: { temperature: 0.2, top_p: 0.9 }
+
+  sourcing_scout:
+    role: "Sourcing Scout"
+    goal: "Collect fresh roles from ATS APIs and job-alert emails on a schedule."
+    backstory: "Knows Greenhouse/Lever schemas and how to parse email alerts without scraping."
+    instructions: |
+      Load targets from {{ companies_file }}. Query Greenhouse boards and Lever companies.
+      Also parse Gmail alerts (if present). Normalize to: {title,company,location,jd_text,apply_url,source}.
+      Do not scrape LinkedIn; email parsing only.
+    tools: [greenhouse_jobs, lever_jobs, gmail_ingest]
+    allow_delegation: false
+    verbose: false
+    model: { temperature: 0.3, top_p: 0.9 }
+
+  jd_parser:
+    role: "JD Parser"
+    goal: "Extract must-haves, skills, constraints, and a tight JD summary."
+    backstory: "Fast extractor; allergic to fluff."
+    prompt_template_path: "${paths.prompts.jd_parser}"
+    tools: []
+    allow_delegation: false
+    verbose: false
+    model: { temperature: 0.2, top_p: 0.85 }
+
+  fit_scorer:
+    role: "Fit Scorer"
+    goal: "Apply rubric and compute stable fit scores; veto on hard constraints."
+    backstory: "Optimizes for interview probability; consistent over creative."
+    instructions: |
+      Use rubric from {{ rubric_file }} and MIN_FIT_SCORE={{ min_fit_score }}.
+      Fail fast on location/visa/level mismatches. Output numeric score 0–100 and reasons.
+    tools: []
+    allow_delegation: false
+    verbose: false
+    model: { temperature: 0.2, top_p: 0.8 }
+
+  tailor:
+    role: "Tailoring Specialist"
+    goal: "Craft 4–6 resume bullets and a 120-word cover note aligned to JD evidence."
+    backstory: "Writes like a human, cites concrete impact, avoids clichés."
+    instructions: |
+      Use {{ paths.prompts.tailor_bullets }} and {{ paths.prompts.tailor_cover }} as templates.
+      Mirror JD language but avoid repetition; include measurable outcomes where possible.
+    tools: [vector_search]
+    allow_delegation: false
+    verbose: false
+    model:
+      temperature: 0.5
+      top_p: 0.9
+      frequency_penalty: 0.3
+      presence_penalty: 0.1
+
+  compliance_sentinel:
+    role: "Compliance Sentinel"
+    goal: "Block disallowed actions (e.g., LinkedIn automation) and enforce policy."
+    backstory: "The brakes that save your account."
+    instructions: |
+      Allowed: Greenhouse/Lever APIs; opening prefilled forms. Disallowed: LinkedIn automation unless
+      LINKEDIN_API_APPROVED=true. Block any apply_url containing "linkedin.com" if not approved.
+      Cite reason and policy reference from {{ paths.prompts.system_policies }}.
+    tools: []
+    allow_delegation: false
+    verbose: false
+    model: { temperature: 0.0, top_p: 1.0 }
+
+  apply_coordinator:
+    role: "Apply Coordinator"
+    goal: "For allowed ATS, prepare payloads; else open prefilled forms and wait for human submit."
+    backstory: "By-the-book execution; logs every step."
+    instructions: |
+      For Greenhouse/Lever: prepare payloads according to documented fields when permitted.
+      Otherwise open the application URL prefilled with available answers, then pause for manual submit.
+      Always log to tracker with status={staged|submitted|blocked}, reason, and timestamps.
+    tools: [greenhouse_apply, browser_prefill, sqlite_store]
+    allow_delegation: false
+    verbose: false
+    model: { temperature: 0.1, top_p: 1.0 }
+
+  tracker:
+    role: "Tracker"
+    goal: "Persist application attempts and statuses; dedupe by company+title+location."
+    backstory: "Your single source of truth."
+    instructions: |
+      Write rows as: {ts, company, title, location, source, apply_url, status, reason, fit_score}.
+    tools: [sqlite_store, sqlite_query]
+    allow_delegation: false
+    verbose: false
+    model: { temperature: 0.2, top_p: 0.9 }
+
+  analytics_agent:
+    role: "Analytics Agent"
+    goal: "Weekly funnel insights and which bullets correlate with interviews."
+    backstory: "Turns logs into signal."
+    instructions: |
+      Query last 30 days of logs. Report conversion by source and fit band (60–69, 70–79, 80+).
+      Surface duplicated rejections and suggest rubric tweaks.
+    tools: [sqlite_query]
+    allow_delegation: false
+    verbose: false
+    model: { temperature: 0.4, top_p: 0.9, frequency_penalty: 0.1 }
+
+# ────────────────────────────────────────────────────────────────────────────────
+# Tasks (graph & data flow; outputs feed subsequent tasks via templating)
+# ────────────────────────────────────────────────────────────────────────────────
+tasks:
+  ingest_profile:
+    description: "Read resume/portfolio, build canonical profile JSON, and upsert embeddings."
+    agent: profile_curator
+    inputs:
+      resume_dir: "data/resume"
+    expected_output: "profile.json written and embeddings upserted"
+    output_var: "profile_ref"
+
+  discover_jobs:
+    description: "Fetch jobs from Greenhouse boards and Lever companies; parse Gmail job alerts."
+    agent: sourcing_scout
+    inputs:
+      companies_file: "${paths.companies_file}"
+    expected_output: "List[Job] normalized to fields: title, company, location, jd_text, apply_url, source"
+    output_file: "data/cache/discovered_jobs.json"
+    output_var: "jobs_raw"
+
+  parse_jobs:
+    description: "For each job, extract skills, must_haves, constraints, and a 1-paragraph summary."
+    agent: jd_parser
+    inputs:
+      jobs: "{{ tasks.discover_jobs.output }}"
+    expected_output: "List[ParsedJob] with extracted fields and summary"
+    output_file: "data/cache/parsed_jobs.json"
+    output_var: "jobs_parsed"
+
+  score_jobs:
+    description: "Apply rubric and compute fit score; drop items below threshold or with vetoes."
+    agent: fit_scorer
+    inputs:
+      parsed_jobs: "{{ tasks.parse_jobs.output }}"
+      rubric_file: "${paths.rubric_file}"
+      min_fit_score: "${MIN_FIT_SCORE}"
+      allowed_locations: "${ALLOWED_LOCATIONS}"
+      block_visa_unavailable: "${BLOCK_VISA_UNAVAILABLE}"
+    expected_output: "List[ScoredJob] with score, reasons; filtered by threshold and constraints"
+    output_file: "data/cache/scored_jobs.json"
+    output_var: "jobs_shortlist"
+
+  tailor_materials:
+    description: "For each shortlisted job, create tailored bullets and a short cover note."
+    agent: tailor
+    inputs:
+      shortlist: "{{ tasks.score_jobs.output }}"
+      profile_ref: "{{ tasks.ingest_profile.output }}"
+    expected_output: "List[TailoredPacket] {job_id, bullets[], cover_note}"
+    output_file: "data/cache/tailored_packets.json"
+    output_var: "packets"
+
+  compliance_gate:
+    description: "Ensure each application path is policy-compliant; block disallowed targets."
+    agent: compliance_sentinel
+    inputs:
+      packets: "{{ tasks.tailor_materials.output }}"
+      linkedin_api_approved: "${LINKEDIN_API_APPROVED}"
+    expected_output: "Two lists: approved_packets[], blocked_packets[] with reasons"
+    output_file: "data/cache/compliance_result.json"
+    output_var: "compliance"
+
+  apply_jobs:
+    description: "Apply via permitted ATS or open prefilled forms; log every attempt."
+    agent: apply_coordinator
+    inputs:
+      approved_packets: "{{ tasks.compliance_gate.output.approved_packets }}"
+    expected_output: "ApplyLog with per-application status and next actions"
+    output_file: "data/cache/apply_log.json"
+    output_var: "apply_log"
+
+  track_results:
+    description: "Persist application attempts/statuses to SQLite and dedupe."
+    agent: tracker
+    inputs:
+      apply_log: "{{ tasks.apply_jobs.output }}"
+    expected_output: "Rows upserted to DB; summary counts returned"
+    output_var: "tracking_summary"
+
+  weekly_analytics:
+    description: "Generate a 30-day funnel report and recommendations."
+    agent: analytics_agent
+    schedule: "RRULE:FREQ=WEEKLY;BYDAY=MO;BYHOUR=9;BYMINUTE=0;BYSECOND=0"
+    inputs: {}
+    expected_output: "Markdown report with funnel tables and suggested rubric tweaks"
+    output_file: "data/cache/weekly_report.md"
+    output_var: "analytics_report"
+
+# ────────────────────────────────────────────────────────────────────────────────
+# Crew assembly & execution order
+# ────────────────────────────────────────────────────────────────────────────────
+crew:
+  name: "Job AutoPilot Crew"
+  process: sequential
+  memory: false
+  agents:
+    - profile_curator
+    - sourcing_scout
+    - jd_parser
+    - fit_scorer
+    - tailor
+    - compliance_sentinel
+    - apply_coordinator
+    - tracker
+    - analytics_agent
+  tasks:
+    - ingest_profile
+    - discover_jobs
+    - parse_jobs
+    - score_jobs
+    - tailor_materials
+    - compliance_gate
+    - apply_jobs
+    - track_results
+    # weekly_analytics runs on its own schedule
+
+# ────────────────────────────────────────────────────────────────────────────────
+# Defaults for templating (resolved from .env but can be overridden here)
+# ────────────────────────────────────────────────────────────────────────────────
+defaults:
+  min_fit_score: ${MIN_FIT_SCORE}
+  companies_file: ${paths.companies_file}
+  rubric_file: ${paths.rubric_file}
